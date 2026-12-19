@@ -1457,6 +1457,56 @@ test('MQTT 5.0 SUBSCRIBE with subscriptionIdentifier 0 is rejected with DISCONNE
   t.assert.equal(packet.reasonCode, 0x82, '0x82 Protocol Error on the wire')
 })
 
+// [MQTT-3.3.4-6] a PUBLISH sent by a client must not contain a Subscription Identifier
+test('MQTT 5.0 PUBLISH carrying a Subscription Identifier is rejected with DISCONNECT 0x82', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  const errors = []
+  broker.on('clientError', (client, err) => { errors.push(err.message) })
+
+  const sub = rawClient(t, port)
+  sub.send({ cmd: 'connect', protocolVersion: 5, clientId: 'si-pub-sub', keepalive: 0 })
+  await sub.next()
+  // subscribed without a Subscription Identifier
+  sub.send({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: 'si/in', qos: 0 }] })
+  await sub.next()
+
+  // mqtt.js drops the identifier from a client PUBLISH, so send it raw
+  const pub = rawClient(t, port)
+  pub.send({ cmd: 'connect', protocolVersion: 5, clientId: 'si-pub', keepalive: 0 })
+  await pub.next()
+  pub.send({ cmd: 'publish', topic: 'si/in', payload: 'from-pub', qos: 1, messageId: 1, properties: { subscriptionIdentifier: 42 } })
+  const reply = await pub.next()
+
+  // a routed publish would reach the subscriber ahead of this marker
+  broker.publish({ topic: 'si/in', payload: Buffer.from('marker'), qos: 0 }, () => {})
+  const delivered = await sub.next()
+  t.assert.deepEqual(
+    { payload: delivered.payload.toString(), subscriptionIdentifier: delivered.properties?.subscriptionIdentifier },
+    { payload: 'marker', subscriptionIdentifier: undefined },
+    'the publish is not routed, so the subscriber never sees an identifier it did not set'
+  )
+  t.assert.deepEqual({ cmd: reply.cmd, reasonCode: reply.reasonCode }, { cmd: 'disconnect', reasonCode: 0x82 }, '0x82 Protocol Error instead of a PUBACK')
+  t.assert.deepEqual(errors, ['subscription identifier is not allowed in PUBLISH'], 'protocol error surfaced once')
+})
+
+test('MQTT 5.0 two PUBLISHes carrying a Subscription Identifier in one read are rejected once', async (t) => {
+  t.plan(3)
+  const { port, broker } = await createServerAndConnect(t)
+  let errors = 0
+  broker.on('clientError', () => { errors++ })
+  const pub = rawClient(t, port)
+  pub.send({ cmd: 'connect', protocolVersion: 5, clientId: 'si-pub-twice', keepalive: 0 })
+  await pub.next()
+  const bad = messageId => pub.encode({ cmd: 'publish', topic: 'si/in', payload: 'x', qos: 1, messageId, properties: { subscriptionIdentifier: 1 } })
+  pub.raw.write(Buffer.concat([bad(1), bad(2)]))
+  const reply = await pub.next()
+  t.assert.deepEqual({ cmd: reply.cmd, reasonCode: reply.reasonCode }, { cmd: 'disconnect', reasonCode: 0x82 }, '0x82 Protocol Error instead of a PUBACK')
+  await pub.closed
+  t.assert.equal(pub.seen.length, 2, 'CONNACK and a single DISCONNECT')
+  t.assert.equal(errors, 1, 'a single clientError')
+})
+
 test('MQTT 5.0 broker.close() sends DISCONNECT 0x8B to connected v5 clients', async (t) => {
   t.plan(1)
   const { broker, connect } = await createServerAndConnect(t)
